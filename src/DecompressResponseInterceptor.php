@@ -25,6 +25,7 @@ final class DecompressResponseInterceptor implements NetworkInterceptor
         }
     }
 
+    #[\Override]
     public function requestViaNetwork(Request $request, Cancellation $cancellation, Stream $stream): Response
     {
         $request->interceptPush(function (Request $request, Response $response): Response {

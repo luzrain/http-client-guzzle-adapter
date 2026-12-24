@@ -12,4 +12,8 @@
             <directory name="vendor" />
         </ignoreFiles>
     </projectFiles>
+    <issueHandlers>
+        <TaintedHtml><errorLevel type="suppress"><directory name="examples" /></errorLevel></TaintedHtml>
+        <TaintedTextWithQuotes><errorLevel type="suppress"><directory name="examples" /></errorLevel></TaintedTextWithQuotes>
+    </issueHandlers>
 </psalm>

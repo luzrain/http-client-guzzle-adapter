@@ -58,12 +58,14 @@ final class GuzzleHandlerAdapter
 
         $this->psrAdapter = new PsrAdapter(
             new class implements PsrRequestFactory {
+                #[\Override]
                 public function createRequest(string $method, $uri): GuzzleRequest
                 {
                     return new GuzzleRequest($method, $uri);
                 }
             },
             new class implements PsrResponseFactory {
+                #[\Override]
                 public function createResponse(int $code = 200, string $reasonPhrase = ''): GuzzleResponse
                 {
                     return new GuzzleResponse($code, reason: $reasonPhrase);
@@ -137,7 +139,6 @@ final class GuzzleHandlerAdapter
                 }
 
                 try {
-                    /** @var PsrResponse $response */
                     $response = $future->await();
 
                     // Prevent destruction of the DeferredCancellation until the response body is destroyed.

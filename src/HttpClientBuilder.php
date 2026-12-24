@@ -108,13 +108,14 @@ final class HttpClientBuilder
                 $cacheKey[$k] = $options[$k] ?? null;
             }
 
+            /** @psalm-suppress PossiblyFalseArgument */
             return \hash('xxh3', \json_encode($cacheKey));
         }
 
         return '0000000000000000';
     }
 
-    private function getProxyConnector(SocketConnector $connector, string $proxy): SocketConnector
+    private function getProxyConnector(SocketConnector|null $connector, string $proxy): SocketConnector
     {
         $uri = new GuzzleUri($proxy);
         $scheme = $uri->getScheme();
