@@ -60,7 +60,7 @@ final class HttpClientBuilder
         $connectContext = (new ConnectContext())->withTlsContext($this->getTlsContext($options));
 
         if (isset($options[RequestOptions::FORCE_IP_RESOLVE])) {
-            $connectContext->withDnsTypeRestriction(match ($options[RequestOptions::FORCE_IP_RESOLVE]) {
+            $connectContext = $connectContext->withDnsTypeRestriction(match ($options[RequestOptions::FORCE_IP_RESOLVE]) {
                 'v4' => DnsRecord::A,
                 'v6' => DnsRecord::AAAA,
                 default => throw new \ValueError(\sprintf('Invalid value for request option "%s": %s', RequestOptions::FORCE_IP_RESOLVE, $options[RequestOptions::FORCE_IP_RESOLVE])),
