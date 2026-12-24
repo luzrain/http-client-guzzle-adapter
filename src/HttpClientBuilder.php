@@ -173,7 +173,7 @@ final class HttpClientBuilder
             );
         }
 
-        throw new \RuntimeException(\sprintf('Unsupported protocol in proxy option: %s', $scheme));
+        throw new \RuntimeException(\sprintf('Unsupported protocol in proxy option: %s', $scheme), 0x70726F78);
     }
 
     private function getTlsContext(array $options): ClientTlsContext|null

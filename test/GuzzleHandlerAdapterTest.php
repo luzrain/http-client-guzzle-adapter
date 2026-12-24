@@ -3,14 +3,22 @@
 namespace Amp\Http\Client\GuzzleAdapter;
 
 use Amp\Cancellation;
+use Amp\CancelledException;
 use Amp\Dns\DnsException;
 use Amp\Dns\DnsRecord;
 use Amp\Dns\DnsResolver;
+use Amp\Http\Client\ApplicationInterceptor;
+use Amp\Http\Client\SocketException;
+use Amp\Socket\DnsSocketConnector;
 use GuzzleHttp\Client;
+use GuzzleHttp\Exception\ConnectException;
+use GuzzleHttp\Exception\RequestException;
 use GuzzleHttp\HandlerStack;
 use GuzzleHttp\Promise\PromiseInterface;
+use GuzzleHttp\Psr7\Request;
 use GuzzleHttp\RequestOptions;
 use PHPUnit\Framework\Attributes\DataProvider;
+use PHPUnit\Framework\Attributes\TestWith;
 use PHPUnit\Framework\TestCase;
 use function Amp\async;
 use function Amp\delay;
@@ -132,5 +140,118 @@ class GuzzleHandlerAdapterTest extends TestCase
 
         self::assertSame('OK', (string) $response->getBody());
         self::assertSame([$dnsRecordType], $resolver->typeRestrictions);
+    }
+
+    public function testRefusedConnectionIsConnectException(): void
+    {
+        $server = listen('127.0.0.1:0');
+        $server->close();
+        $client = new Client(['handler' => new GuzzleHandlerAdapter(new DnsSocketConnector()), 'proxy' => null]);
+        $this->expectException(ConnectException::class);
+        $client->get("http://{$server->getAddress()}");
+    }
+
+    public function testDisconnectAfterRequestIsConnectException(): void
+    {
+        $address = $this->startServer(''); // Closes the connection without an answer.
+        $client = new Client(['handler' => new GuzzleHandlerAdapter(), 'proxy' => null]);
+        $this->expectException(ConnectException::class);
+        $client->get("http://$address");
+    }
+
+    public function testTlsHandshakeFailureIsConnectException(): void
+    {
+        $address = $this->startServer(''); // Closes the connection during the TLS handshake.
+        $client = new Client(['handler' => new GuzzleHandlerAdapter(), 'proxy' => null]);
+        $this->expectException(ConnectException::class);
+        $client->get("https://$address");
+    }
+
+    #[TestWith(["HTTP/1.1 999 Status out of range\r\n\r\n", SocketException::class])]
+    #[TestWith(["HTTP/1.1 200 Invalid\nreason\r\nContent-Length: 0\r\n\r\n", \InvalidArgumentException::class])]
+    public function testUnusableResponseIsRequestException(string $response, string $expectedPrevious): void
+    {
+        $address = $this->startServer($response);
+        $client = new Client(['handler' => new GuzzleHandlerAdapter(), 'proxy' => null]);
+        try {
+            $client->get("http://$address");
+            $this->fail('Expected a RequestException');
+        } catch (RequestException $exception) {
+            $this->assertInstanceOf($expectedPrevious, $exception->getPrevious());
+        }
+    }
+
+    public function testUnwritableSinkIsRequestExceptionWithResponse(): void
+    {
+        $address = $this->startServer("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nOK");
+        $client = new Client(['handler' => new GuzzleHandlerAdapter(), 'proxy' => null]);
+        try {
+            $client->get("http://$address", ['sink' => __DIR__]);
+            $this->fail('Expected a RequestException');
+        } catch (RequestException $exception) {
+            $this->assertStringContainsString(__DIR__, $exception->getMessage());
+            $this->assertSame(200, $exception->getResponse()?->getStatusCode());
+            $this->assertSame('', (string) $exception->getResponse()->getBody());
+        }
+    }
+
+    public function testInvalidForceIpResolveIsPlainException(): void
+    {
+        $client = new Client(['handler' => new GuzzleHandlerAdapter(), 'proxy' => null]);
+        $this->expectException(\ValueError::class);
+        $client->get('http://example.com', ['force_ip_resolve' => 'v5']);
+    }
+
+    public function testInvalidSinkIsPlainException(): void
+    {
+        $address = $this->startServer("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nOK");
+        $client = new Client(['handler' => new GuzzleHandlerAdapter(), 'proxy' => null]);
+        $this->expectException(\InvalidArgumentException::class);
+        $client->get("http://$address", ['sink' => 123]);
+    }
+
+    public function testUnsupportedProxySchemeIsConnectException(): void
+    {
+        $client = new Client(['handler' => new GuzzleHandlerAdapter(), 'proxy' => 'ftp://example.com']);
+        $this->expectException(ConnectException::class);
+        $client->get('http://example.com');
+    }
+
+    public function testMissingSinkDirectoryIsPlainExceptionBeforeRequest(): void
+    {
+        $directory = __DIR__ . '/missing';
+        $handler = new GuzzleHandlerAdapter();
+        $request = new Request('GET', 'http://example.com');
+        $this->expectException(\RuntimeException::class);
+        $handler($request, ['sink' => "$directory/file"]); // No wait(): the call itself has to throw, before anything is sent.
+    }
+
+    public function testClientCancellationIsRequestException(): void
+    {
+        $cancelledException = new CancelledException();
+        $interceptor = $this->createStub(ApplicationInterceptor::class);
+        $interceptor->method('request')->willThrowException($cancelledException);
+        $client = new Client(['handler' => new GuzzleHandlerAdapter(interceptors: [$interceptor]), 'proxy' => null]);
+        try {
+            $client->get('http://example.com');
+            $this->fail('Expected a RequestException');
+        } catch (RequestException $exception) {
+            $this->assertSame($cancelledException, $exception->getPrevious());
+        }
+    }
+
+    /**
+     * Starts a local server that reads one request, sends the given response and closes the connection.
+     */
+    private function startServer(string $response): string
+    {
+        $server = listen('127.0.0.1:0');
+        async(function () use ($server, $response): void {
+            $socket = $server->accept();
+            $socket->read();
+            $socket->write($response);
+            $socket->end();
+        })->ignore();
+        return (string) $server->getAddress();
     }
 }

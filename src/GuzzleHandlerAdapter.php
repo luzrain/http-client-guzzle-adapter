@@ -4,17 +4,17 @@ declare(strict_types=1);
 
 namespace Amp\Http\Client\GuzzleAdapter;
 
-use Amp\ByteStream\ClosedException;
 use Amp\ByteStream\StreamException;
 use Amp\Cancellation;
 use Amp\CancelledException;
 use Amp\DeferredCancellation;
 use Amp\Dns\DnsException;
 use Amp\File\File;
+use Amp\File\FilesystemException;
 use Amp\Http\Client\ApplicationInterceptor;
 use Amp\Http\Client\Psr7\PsrAdapter;
-use Amp\Http\Client\Psr7\PsrHttpClientException;
 use Amp\Http\Client\Response;
+use Amp\Http\Client\SocketException;
 use Amp\Http\Client\TimeoutException;
 use Amp\Socket\SocketConnector;
 use GuzzleHttp\Exception\ConnectException;
@@ -80,6 +80,11 @@ final class GuzzleHandlerAdapter
             throw new \RuntimeException('Cannot provide curl options when using AMP backend!');
         }
 
+        $sink = $options[RequestOptions::SINK] ?? null;
+        if (\is_string($sink) && !\is_dir(\dirname($sink))) {
+            throw new \RuntimeException(\sprintf('Directory %s does not exist for sink value of %s', \dirname($sink), $sink));
+        }
+
         $deferredCancellation = new DeferredCancellation();
         $cancellation = $deferredCancellation->getCancellation();
         $future = async(function () use ($request, $options, $cancellation): PsrResponse {
@@ -110,23 +115,29 @@ final class GuzzleHandlerAdapter
             if (isset($options[RequestOptions::SINK])) {
                 $file = $options[RequestOptions::SINK];
                 if (!\is_string($file)) {
-                    throw new \RuntimeException("Only a file name can be provided as sink!");
+                    throw new \InvalidArgumentException('Only a file name can be provided as sink!');
                 }
 
                 try {
                     $fileStream = $this->pipeResponseToFile($response, $file, $cancellation);
-                } catch (ClosedException|StreamException $exception) {
-                    throw new PsrHttpClientException(\sprintf(
-                        'Failed streaming body to file "%s": %s',
-                        $file,
-                        $exception->getMessage(),
-                    ), request: $request, previous: $exception);
+                } catch (FilesystemException|StreamException $exception) {
+                    $response->setBody(''); // The rejection cancels the request, the original body cannot be read then
+                    throw new RequestException(
+                        message: \sprintf('Failed streaming body to file "%s": %s', $file, $exception->getMessage()),
+                        request: $request,
+                        response: $this->psrAdapter->toPsrResponse($response),
+                        previous: $exception,
+                    );
                 }
 
                 $response->setBody($fileStream);
             }
 
-            return $this->psrAdapter->toPsrResponse($response);
+            try {
+                return $this->psrAdapter->toPsrResponse($response);
+            } catch (\InvalidArgumentException $exception) { // The server sent a header that Guzzle does not accept
+                throw new RequestException($exception->getMessage(), $request, null, $exception);
+            }
         });
 
         $future->ignore();
@@ -141,20 +152,28 @@ final class GuzzleHandlerAdapter
                 try {
                     $response = $future->await();
 
-                    // Prevent destruction of the DeferredCancellation until the response body is destroyed.
+                    // Prevent destruction of the DeferredCancellation until the response body is destroyed
                     $this->deferredCancellations[$response->getBody()] = $deferredCancellation;
 
                     $promise->resolve($response);
                 } catch (CancelledException $e) {
                     if (!$cancellation->isRequested()) {
-                        $promise->reject($e);
+                        $promise->reject(new RequestException($e->getMessage(), $request, null, $e));
                     }
+                } catch (\Error|\LogicException|RequestException $e) {
+                    $promise->reject($e);
                 } catch (\Throwable $e) {
                     if ($e instanceof TimeoutException) {
                         $e = new ConnectException($e->getMessage(), $request, $e);
                     } elseif ($e->getPrevious()?->getPrevious() instanceof DnsException) {
                         // Wrap DNS resolution exception to ConnectException
                         $e = new ConnectException($e->getPrevious()?->getMessage() ?? '', $request, $e);
+                    } elseif ($e instanceof SocketException && ($e->getPrevious() === null || $e->getPrevious() instanceof StreamException)) {
+                        // Any other cause means that the server did answer, but not with a usable response
+                        $e = new ConnectException($e->getMessage(), $request, $e);
+                    } elseif ($e instanceof \RuntimeException && $e->getCode() === 0x70726F78) {
+                        // Thrown by HttpClientBuilder for an unsupported proxy scheme
+                        $e = new ConnectException($e->getMessage(), $request, $e);
                     } else {
                         $e = new RequestException($e->getMessage(), $request, null, $e);
                     }
