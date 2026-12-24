@@ -120,7 +120,12 @@ final class HttpClientBuilder
         $uri = new GuzzleUri($proxy);
         $scheme = $uri->getScheme();
         $host = $uri->getHost();
-        $port = $uri->getPort();
+        $port = $uri->getPort() ?? match ($scheme) {
+            'http' => 80,
+            'https' => 443,
+            'socks5' => 1080,
+            default => null, // Unsupported scheme: the throw at the end of this method handles it
+        };
         $userInfo = \urldecode($uri->getUserInfo());
 
         if ($scheme === 'socks5') {
