@@ -2,17 +2,17 @@
 
 namespace Amp\Http\Client\GuzzleAdapter;
 
-use Amp\PHPUnit\AsyncTestCase;
 use GuzzleHttp\Client;
 use GuzzleHttp\HandlerStack;
 use GuzzleHttp\Promise\PromiseInterface;
+use PHPUnit\Framework\TestCase;
 use function Amp\async;
 use function Amp\delay;
 
 /**
  * @covers \Amp\Http\Client\Psr7\GuzzleHandlerAdapter
  */
-class GuzzleHandlerAdapterTest extends AsyncTestCase
+class GuzzleHandlerAdapterTest extends TestCase
 {
     public function testRequest(): void
     {
