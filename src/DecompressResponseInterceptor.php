@@ -45,7 +45,10 @@ final class DecompressResponseInterceptor implements NetworkInterceptor
 
         if ($encoding !== 0) {
             $response->setBody(new DecompressingReadableStream($response->getBody(), $encoding));
+            $response->setHeader('x-encoded-content-encoding', $response->getHeaderArray('content-encoding'));
+            $response->setHeader('x-encoded-content-length', $response->getHeaderArray('content-length'));
             $response->removeHeader('content-encoding');
+            $response->removeHeader('content-length');
         }
 
         return $response;
