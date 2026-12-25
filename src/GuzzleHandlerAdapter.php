@@ -12,13 +12,21 @@ use Amp\Dns\DnsException;
 use Amp\File\File;
 use Amp\File\FilesystemException;
 use Amp\Http\Client\ApplicationInterceptor;
+use Amp\Http\Client\HttpException;
 use Amp\Http\Client\Psr7\PsrAdapter;
 use Amp\Http\Client\Response;
 use Amp\Http\Client\SocketException;
 use Amp\Http\Client\TimeoutException;
 use Amp\Socket\SocketConnector;
+use Amp\Socket\SocketException as ConnectionException;
 use GuzzleHttp\Exception\ConnectException;
+use GuzzleHttp\Exception\ConnectTimeoutException;
+use GuzzleHttp\Exception\InvalidArgumentException;
+use GuzzleHttp\Exception\NetworkException;
+use GuzzleHttp\Exception\NetworkTimeoutException;
 use GuzzleHttp\Exception\RequestException;
+use GuzzleHttp\Exception\ResponseException;
+use GuzzleHttp\Exception\ResponseTransferException;
 use GuzzleHttp\Promise\Promise;
 use GuzzleHttp\Promise\PromiseInterface;
 use GuzzleHttp\Psr7\Request as GuzzleRequest;
@@ -76,6 +84,11 @@ final class GuzzleHandlerAdapter
 
     public function __invoke(PsrRequest $request, array $options): PromiseInterface
     {
+        if (!\in_array($request->getProtocolVersion(), ['1.0', '1.1', '2', '2.0'], true)) {
+            $message = \sprintf('HTTP/%s is not supported by the AMPHP handler.', $request->getProtocolVersion());
+            throw \class_exists(ResponseException::class) ? new RequestException($message, $request) : new ConnectException($message, $request);
+        }
+
         $protocols = $options[RequestOptions::PROTOCOLS] ?? ['http', 'https'];
         if (!\is_array($protocols) || $protocols === [] || \array_any($protocols, fn ($protocol) => !\in_array($protocol, ['http', 'https'], true))) {
             throw new InvalidArgumentException('protocols must be a non-empty array of "http" and/or "https"');
@@ -90,7 +103,8 @@ final class GuzzleHandlerAdapter
 
         $sink = $options[RequestOptions::SINK] ?? null;
         if (\is_string($sink) && !\is_dir(\dirname($sink))) {
-            throw new \RuntimeException(\sprintf('Directory %s does not exist for sink value of %s', \dirname($sink), $sink));
+            $message = \sprintf('Directory %s does not exist for sink value of %s', \dirname($sink), $sink);
+            throw \class_exists(ResponseException::class) ? new RequestException($message, $request) : new \RuntimeException($message); // Guzzle 8 or 7
         }
 
         $deferredCancellation = new DeferredCancellation();
@@ -131,7 +145,11 @@ final class GuzzleHandlerAdapter
                     $fileStream = $this->pipeResponseToFile($response, $file, $cancellation);
                 } catch (FilesystemException|StreamException $exception) {
                     $response->setBody(''); // The rejection cancels the request, the original body cannot be read then
-                    throw new RequestException(
+                    $exceptionClass = \class_exists(ResponseException::class) ? ResponseException::class : RequestException::class; // Guzzle 8 or 7
+                    if ($exception->getPrevious() instanceof HttpException && \class_exists(ResponseTransferException::class)) {
+                        $exceptionClass = ResponseTransferException::class; // The response broke off, the file is fine
+                    }
+                    throw new $exceptionClass(
                         message: \sprintf('Failed streaming body to file "%s": %s', $file, $exception->getMessage()),
                         request: $request,
                         response: $this->psrAdapter->toPsrResponse($response),
@@ -145,7 +163,7 @@ final class GuzzleHandlerAdapter
             try {
                 return $this->psrAdapter->toPsrResponse($response);
             } catch (\InvalidArgumentException $exception) { // The server sent a header that Guzzle does not accept
-                throw new RequestException($exception->getMessage(), $request, null, $exception);
+                throw new RequestException(message: $exception->getMessage(), request: $request, previous: $exception);
             }
         });
 
@@ -167,24 +185,31 @@ final class GuzzleHandlerAdapter
                     $promise->resolve($response);
                 } catch (CancelledException $e) {
                     if (!$cancellation->isRequested()) {
-                        $promise->reject(new RequestException($e->getMessage(), $request, null, $e));
+                        $promise->reject(new RequestException(message: $e->getMessage(), request: $request, previous: $e));
                     }
                 } catch (\Error|\LogicException|RequestException $e) {
                     $promise->reject($e);
                 } catch (\Throwable $e) {
                     if ($e instanceof TimeoutException) {
-                        $e = new ConnectException($e->getMessage(), $request, $e);
+                        $class = \class_exists(NetworkTimeoutException::class) ? NetworkTimeoutException::class : ConnectException::class;
+                        $e = new $class($e->getMessage(), $request, $e);
                     } elseif ($e->getPrevious()?->getPrevious() instanceof DnsException) {
                         // Wrap DNS resolution exception to ConnectException
                         $e = new ConnectException($e->getPrevious()?->getMessage() ?? '', $request, $e);
                     } elseif ($e instanceof SocketException && ($e->getPrevious() === null || $e->getPrevious() instanceof StreamException)) {
                         // Any other cause means that the server did answer, but not with a usable response
-                        $e = new ConnectException($e->getMessage(), $request, $e);
+                        $class = match (true) { // The first two exist in Guzzle 8 only
+                            !$e->getPrevious() instanceof ConnectionException && \class_exists(NetworkException::class) => NetworkException::class,
+                            // The retrying connector keeps the reason only in its message
+                            \str_contains($e->getPrevious()?->getMessage() ?? '', 'timeout exceeded') && \class_exists(ConnectTimeoutException::class) => ConnectTimeoutException::class,
+                            default => ConnectException::class,
+                        };
+                        $e = new $class($e->getMessage(), $request, $e);
                     } elseif ($e instanceof \RuntimeException && $e->getCode() === 0x70726F78) {
                         // Thrown by HttpClientBuilder for an unsupported proxy scheme
-                        $e = new ConnectException($e->getMessage(), $request, $e);
+                        $e = \class_exists(ResponseException::class) ? new InvalidArgumentException($e->getMessage(), previous: $e) : new ConnectException($e->getMessage(), $request, $e);
                     } else {
-                        $e = new RequestException($e->getMessage(), $request, null, $e);
+                        $e = new RequestException(message: $e->getMessage(), request: $request, previous: $e);
                     }
 
                     $promise->reject($e);

@@ -20,6 +20,7 @@ use Amp\Socket\ClientTlsContext;
 use Amp\Socket\ConnectContext;
 use Amp\Socket\SocketConnector;
 use Amp\Socket\Socks5SocketConnector;
+use GuzzleHttp\ProxyOptions;
 use GuzzleHttp\Psr7\Uri as GuzzleUri;
 use GuzzleHttp\RequestOptions;
 use GuzzleHttp\Utils;
@@ -43,9 +44,11 @@ final class HttpClientBuilder
         $requestHost = $request->getUri()->getHost();
         $proxyOption = $options[RequestOptions::PROXY] ?? null;
 
-        if (\is_string($proxyOption)) {
+        if (\class_exists(ProxyOptions::class)) { // Guzzle 8
+            $proxy = ProxyOptions::resolve($request->getUri(), $proxyOption)->getProxy();
+        } elseif (\is_string($proxyOption)) {
             $proxy = $proxyOption;
-        } elseif (\is_array($proxyOption) && isset($proxyOption[$requestScheme]) && (!isset($proxyOption['no']) || !Utils::isHostInNoProxy($requestHost, $proxyOption['no']))) {
+        } elseif (\is_array($proxyOption) && isset($proxyOption[$requestScheme]) && (!isset($proxyOption['no']) || !\method_exists(Utils::class, 'isHostInNoProxy') || !Utils::isHostInNoProxy($requestHost, $proxyOption['no']))) {
             $proxy = $proxyOption[$requestScheme];
         } else {
             $proxy = null;

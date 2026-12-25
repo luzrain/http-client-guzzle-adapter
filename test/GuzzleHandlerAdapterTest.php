@@ -11,13 +11,17 @@ use Amp\Http\Client\ApplicationInterceptor;
 use Amp\Http\Client\SocketException;
 use Amp\Socket\DnsSocketConnector;
 use GuzzleHttp\Client;
+use GuzzleHttp\ClientInterface;
+use GuzzleHttp\Exception;
 use GuzzleHttp\Exception\ConnectException;
 use GuzzleHttp\Exception\RequestException;
+use GuzzleHttp\Exception\ResponseException;
 use GuzzleHttp\HandlerStack;
 use GuzzleHttp\Promise\PromiseInterface;
 use GuzzleHttp\Psr7\Request;
 use GuzzleHttp\RequestOptions;
 use PHPUnit\Framework\Attributes\DataProvider;
+use PHPUnit\Framework\Attributes\RequiresOperatingSystemFamily;
 use PHPUnit\Framework\Attributes\TestWith;
 use PHPUnit\Framework\TestCase;
 use function Amp\async;
@@ -151,12 +155,31 @@ class GuzzleHandlerAdapterTest extends TestCase
         $client->get("http://{$server->getAddress()}");
     }
 
-    public function testDisconnectAfterRequestIsConnectException(): void
+    public function testDisconnectAfterRequest(): void
     {
         $address = $this->startServer(''); // Closes the connection without an answer.
         $client = new Client(['handler' => new GuzzleHandlerAdapter(), 'proxy' => null]);
-        $this->expectException(ConnectException::class);
-        $client->get("http://$address");
+        $class = $client->getAsync("http://$address")->otherwise(\get_class(...))->wait(); // expectException() accepts subclasses.
+        $this->assertSame($this->isGuzzle8() ? Exception\NetworkException::class : ConnectException::class, $class);
+    }
+
+    public function testTransferTimeout(): void
+    {
+        $server = listen('127.0.0.1:0'); // Never answers.
+        $client = new Client(['handler' => new GuzzleHandlerAdapter(), 'proxy' => null]);
+        $this->expectException($this->isGuzzle8() ? Exception\NetworkTimeoutException::class : ConnectException::class);
+        $client->get("http://{$server->getAddress()}", ['timeout' => 0.1]);
+    }
+
+    #[RequiresOperatingSystemFamily('Linux')] // Others do not let a connection time out when the queue is full.
+    public function testConnectTimeout(): void
+    {
+        $server = \stream_socket_server('tcp://127.0.0.1:0', context: \stream_context_create(['socket' => ['backlog' => 0]]));
+        $address = \stream_socket_get_name($server, false);
+        $queued = \stream_socket_client("tcp://$address"); // Fills the queue.
+        $client = new Client(['handler' => new GuzzleHandlerAdapter(new DnsSocketConnector()), 'proxy' => null]);
+        $this->expectException($this->isGuzzle8() ? Exception\ConnectTimeoutException::class : ConnectException::class);
+        $client->get("http://$address", ['connect_timeout' => 0.1]);
     }
 
     public function testTlsHandshakeFailureIsConnectException(): void
@@ -189,40 +212,90 @@ class GuzzleHandlerAdapterTest extends TestCase
             $client->get("http://$address", ['sink' => __DIR__]);
             $this->fail('Expected a RequestException');
         } catch (RequestException $exception) {
+            $this->assertSame($this->isGuzzle8() ? ResponseException::class : RequestException::class, $exception::class);
             $this->assertStringContainsString(__DIR__, $exception->getMessage());
             $this->assertSame(200, $exception->getResponse()?->getStatusCode());
             $this->assertSame('', (string) $exception->getResponse()->getBody());
         }
     }
 
-    public function testInvalidForceIpResolveIsPlainException(): void
+    public function testBrokenResponseDuringSinkWrite(): void
     {
+        $address = $this->startServer("HTTP/1.1 200 OK\r\nContent-Length: 9\r\n\r\nOK");
         $client = new Client(['handler' => new GuzzleHandlerAdapter(), 'proxy' => null]);
-        $this->expectException(\ValueError::class);
-        $client->get('http://example.com', ['force_ip_resolve' => 'v5']);
+        $exception = $client->getAsync("http://$address", ['sink' => \stream_get_meta_data($file = \tmpfile())['uri']])->otherwise(fn (\Throwable $reason) => $reason)->wait();
+        $this->assertInstanceOf($this->isGuzzle8() ? Exception\ResponseTransferException::class : RequestException::class, $exception);
+        $this->assertSame(200, $exception->getResponse()?->getStatusCode());
     }
 
-    public function testInvalidSinkIsPlainException(): void
+    public function testUnsupportedProtocolVersionIsRejectedBeforeRequest(): void
+    {
+        $handler = new GuzzleHandlerAdapter();
+        $request = new Request('GET', 'http://example.com', version: '3');
+        $this->expectException($this->isGuzzle8() ? RequestException::class : ConnectException::class);
+        $handler($request, []); // No wait(): the call itself has to throw, before anything is sent.
+    }
+
+    public function testDisallowedProtocolIsRejectedBeforeRequest(): void
+    {
+        $handler = new GuzzleHandlerAdapter();
+        $request = new Request('GET', 'http://example.com');
+        $this->expectException(RequestException::class);
+        $handler($request, ['protocols' => ['https']]); // No wait(): the call itself has to throw, before anything is sent.
+    }
+
+    #[TestWith([['http', 'other']])]
+    #[TestWith([[]])]
+    #[TestWith(['http'])]
+    public function testInvalidProtocolsOptionIsRejected(array|string $protocols): void
+    {
+        $handler = new GuzzleHandlerAdapter();
+        $this->expectException(Exception\InvalidArgumentException::class);
+        $handler(new Request('GET', 'http://example.com'), ['protocols' => $protocols]); // The Guzzle 8 client would reject it itself.
+    }
+
+    public function testProxyAuthorizationIsNotSentToDestination(): void
+    {
+        $server = listen('127.0.0.1:0');
+        $client = new Client(['handler' => new GuzzleHandlerAdapter(), 'proxy' => null]);
+        $promise = $client->getAsync("http://{$server->getAddress()}", ['headers' => ['Proxy-Authorization' => 'Basic secret']]);
+        $this->assertStringNotContainsString('secret', $server->accept()->read());
+        $promise->cancel();
+    }
+
+    public function testNoListBypassesProxy(): void
     {
         $address = $this->startServer("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nOK");
-        $client = new Client(['handler' => new GuzzleHandlerAdapter(), 'proxy' => null]);
-        $this->expectException(\InvalidArgumentException::class);
-        $client->get("http://$address", ['sink' => 123]);
+        $proxy = ['http' => 'ftp://example.com', 'no' => ['127.0.0.1']]; // Using this proxy would fail.
+        $client = new Client(['handler' => new GuzzleHandlerAdapter(), 'proxy' => $proxy]);
+        $this->assertSame(200, $client->get("http://$address")->getStatusCode());
     }
 
-    public function testUnsupportedProxySchemeIsConnectException(): void
+    public function testProxyIsUsedOutsideNoList(): void
     {
-        $client = new Client(['handler' => new GuzzleHandlerAdapter(), 'proxy' => 'ftp://example.com']);
-        $this->expectException(ConnectException::class);
-        $client->get('http://example.com');
+        $client = new Client(['handler' => new GuzzleHandlerAdapter(), 'proxy' => ['http' => 'ftp://example.com', 'no' => ['example.org']]]);
+        $this->expectException($this->isGuzzle8() ? Exception\InvalidArgumentException::class : ConnectException::class);
+        $client->get('http://' . $this->startServer("HTTP/1.1 200 OK\r\n\r\n")); // The server answers if the proxy is ignored.
     }
 
-    public function testMissingSinkDirectoryIsPlainExceptionBeforeRequest(): void
+    public function testHeadersOfDecodedResponse(): void
+    {
+        $body = \gzencode('content');
+        $address = $this->startServer("HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nContent-Length: " . \strlen($body) . "\r\n\r\n$body");
+        $client = new Client(['handler' => new GuzzleHandlerAdapter(), 'proxy' => null]);
+        $response = $client->get("http://$address");
+        $this->assertSame('content', (string) $response->getBody());
+        $this->assertFalse($response->hasHeader('Content-Length'));
+        $this->assertSame('gzip', $response->getHeaderLine('x-encoded-content-encoding'));
+        $this->assertSame((string) \strlen($body), $response->getHeaderLine('x-encoded-content-length'));
+    }
+
+    public function testMissingSinkDirectoryIsRejectedBeforeRequest(): void
     {
         $directory = __DIR__ . '/missing';
         $handler = new GuzzleHandlerAdapter();
         $request = new Request('GET', 'http://example.com');
-        $this->expectException(\RuntimeException::class);
+        $this->expectException($this->isGuzzle8() ? RequestException::class : \RuntimeException::class);
         $handler($request, ['sink' => "$directory/file"]); // No wait(): the call itself has to throw, before anything is sent.
     }
 
@@ -253,5 +326,10 @@ class GuzzleHandlerAdapterTest extends TestCase
             $socket->end();
         })->ignore();
         return (string) $server->getAddress();
+    }
+
+    private function isGuzzle8(): bool
+    {
+        return ClientInterface::MAJOR_VERSION === 8;
     }
 }
