@@ -101,6 +101,7 @@ final class GuzzleHandlerAdapter
             }
 
             $ampRequest = $this->psrAdapter->fromPsrRequest($request);
+            $ampRequest->removeHeader('Proxy-Authorization'); // Meant for a proxy, the destination must not see it
             $ampRequest->setTransferTimeout((float) ($options[RequestOptions::TIMEOUT] ?? 0));
             $ampRequest->setInactivityTimeout((float) ($options[RequestOptions::TIMEOUT] ?? 0));
             $ampRequest->setTcpConnectTimeout((float) ($options[RequestOptions::CONNECT_TIMEOUT] ?? 60));
