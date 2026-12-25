@@ -76,6 +76,14 @@ final class GuzzleHandlerAdapter
 
     public function __invoke(PsrRequest $request, array $options): PromiseInterface
     {
+        $protocols = $options[RequestOptions::PROTOCOLS] ?? ['http', 'https'];
+        if (!\is_array($protocols) || $protocols === [] || \array_any($protocols, fn ($protocol) => !\in_array($protocol, ['http', 'https'], true))) {
+            throw new InvalidArgumentException('protocols must be a non-empty array of "http" and/or "https"');
+        }
+        if (!\in_array($request->getUri()->getScheme(), $protocols, true)) {
+            throw new RequestException(\sprintf('The scheme "%s" is not allowed by the protocols request option', $request->getUri()->getScheme()), $request);
+        }
+
         if (isset($options['curl']) && !empty($options['curl'])) {
             throw new \RuntimeException('Cannot provide curl options when using AMP backend!');
         }
